@@ -9,28 +9,93 @@ internal sealed record ConvexEdge(Vector3 A, Vector3 B, int Face1, int Face2, Ve
 /// <summary>
 /// A convex solid made of flat faces, for chamfer and fillet on the shapes with flat sides (F-EDG-01: prism, wedge). Every treated edge
 /// becomes one or more half-spaces (a chamfer: one plane through the points at the distance <c>size</c> on both faces; a fillet: planes
-/// tangent to the arc that touches both faces, around the arc), and the solid is cut by them one after the other. All new points are
-/// computed the same way from both sides of an edge, so the faces still fit together and the mesh is watertight.
+/// tangent to the arc that touches both faces, around the arc), and the solid is cut by them one after the other in double precision.
+/// Vertices are tracked by index and every cut edge creates one shared vertex ID, while the cap face is closed directly from the
+/// unmatched boundary edges, so the topology stays watertight regardless of platform rounding.
 /// </summary>
 internal sealed class ConvexSolid
 {
+    private readonly record struct Vec3(double X, double Y, double Z)
+    {
+        public static Vec3 Zero => default;
+        public static Vec3 UnitX => new(1, 0, 0);
+        public static Vec3 UnitZ => new(0, 0, 1);
+
+        public static Vec3 From(Vector3 v) => new(v.X, v.Y, v.Z);
+        public Vector3 ToVector3() => new((float)X, (float)Y, (float)Z);
+
+        public static Vec3 operator +(Vec3 a, Vec3 b) => new(a.X + b.X, a.Y + b.Y, a.Z + b.Z);
+        public static Vec3 operator -(Vec3 a, Vec3 b) => new(a.X - b.X, a.Y - b.Y, a.Z - b.Z);
+        public static Vec3 operator *(Vec3 a, double s) => new(a.X * s, a.Y * s, a.Z * s);
+        public static Vec3 operator *(double s, Vec3 a) => new(a.X * s, a.Y * s, a.Z * s);
+        public static Vec3 operator /(Vec3 a, double s) => new(a.X / s, a.Y / s, a.Z / s);
+
+        public static double Dot(Vec3 a, Vec3 b) => a.X * b.X + a.Y * b.Y + a.Z * b.Z;
+
+        public static Vec3 Cross(Vec3 a, Vec3 b) => new(
+            a.Y * b.Z - a.Z * b.Y,
+            a.Z * b.X - a.X * b.Z,
+            a.X * b.Y - a.Y * b.X);
+
+        public static double DistanceSquared(Vec3 a, Vec3 b)
+        {
+            var d = a - b;
+            return Dot(d, d);
+        }
+
+        public static Vec3 Normalize(Vec3 v)
+        {
+            var length = Math.Sqrt(Dot(v, v));
+            return length > 0 ? v / length : Zero;
+        }
+    }
+
+    private sealed record EdgeInfo(ConvexEdge Edge, int VertexA, int VertexB, int Face1, int Face2, Vec3 Normal1, Vec3 Normal2);
+
     /// <summary>A cut may use at most this much of the width of each face next to the edge.</summary>
-    private const float Margin = 0.45f;
+    private const double Margin = 0.45;
 
-    private const float MinInnerAngle = 15; // degrees: an edge sharper than this, or flatter than the other limit, is left as it is
-    private const float MaxInnerAngle = 172;
-    private const float MinCornerAngle = 20; // an edge that ends at a corner of a face sharper than this (a needle) is left as it is
+    private const double MinInnerAngle = 15; // degrees: an edge sharper than this, or flatter than the other limit, is left as it is
+    private const double MaxInnerAngle = 172;
+    private const double MinCornerAngle = 20; // an edge that ends at a corner of a face sharper than this (a needle) is left as it is
     private const int QuarterSteps = 8;
-    private const float OnPlane = 1e-5f;
+    private const double OnPlane = 1e-9;
 
-    private List<List<Vector3>> _faces;
+    private readonly List<Vec3> _vertices = [];
+    private List<List<int>> _faces;
+    private readonly List<EdgeInfo> _edgeInfos;
     private readonly List<ConvexEdge> _edges;
 
     /// <param name="faces">The faces as polygons that are counter-clockwise seen from outside.</param>
     public ConvexSolid(IEnumerable<IReadOnlyList<Vector3>> faces)
     {
-        _faces = [.. faces.Select(f => f.ToList())];
-        _edges = FindEdges(_faces);
+        var vertexIds = new Dictionary<(int, int, int), int>();
+        int GetVertexId(Vector3 v)
+        {
+            var key = ((int)MathF.Round(v.X * 1e4f), (int)MathF.Round(v.Y * 1e4f), (int)MathF.Round(v.Z * 1e4f));
+            if (vertexIds.TryGetValue(key, out var id)) return id;
+            id = _vertices.Count;
+            _vertices.Add(Vec3.From(v));
+            vertexIds[key] = id;
+            return id;
+        }
+
+        _faces = [];
+        foreach (var face in faces)
+        {
+            var ids = new List<int>(face.Count);
+            foreach (var v in face)
+            {
+                var id = GetVertexId(v);
+                if (ids.Count == 0 || ids[^1] != id) ids.Add(id);
+            }
+
+            while (ids.Count > 1 && ids[0] == ids[^1]) ids.RemoveAt(ids.Count - 1);
+            if (ids.Count >= 3) _faces.Add(ids);
+        }
+
+        _edgeInfos = FindEdges(_faces, _vertices);
+        _edges = [.. _edgeInfos.Select(e => e.Edge)];
     }
 
     public IReadOnlyList<ConvexEdge> Edges => _edges;
@@ -42,247 +107,286 @@ internal sealed class ConvexSolid
     public void Treat(Func<ConvexEdge, bool> select, float size, EdgeKind kind)
     {
         // all cuts are worked out on the original solid, then applied
-        var planes = new List<(Vector3 Normal, float Offset)>();
-        foreach (var edge in _edges.Where(select)) planes.AddRange(PlanesOf(edge, size, kind));
+        var planes = new List<(Vec3 Normal, double Offset)>();
+        foreach (var info in _edgeInfos)
+        {
+            if (select(info.Edge)) planes.AddRange(PlanesOf(info, size, kind));
+        }
+
         foreach (var (normal, offset) in planes) Clip(normal, offset);
     }
 
-    private List<(Vector3 Normal, float Offset)> PlanesOf(ConvexEdge edge, float size, EdgeKind kind)
+    private List<(Vec3 Normal, double Offset)> PlanesOf(EdgeInfo info, double size, EdgeKind kind)
     {
-        var e = Vector3.Normalize(edge.B - edge.A);
-        Vector3 d1 = Inward(_faces[edge.Face1], edge.A, e), d2 = Inward(_faces[edge.Face2], edge.A, e);
-        var alpha = MathF.Acos(Math.Clamp(Vector3.Dot(d1, d2), -1f, 1f)) * 180 / MathF.PI; // the angle between the faces inside the material
+        var a = _vertices[info.VertexA];
+        var b = _vertices[info.VertexB];
+        var e = Vec3.Normalize(b - a);
+        var f1 = _faces[info.Face1];
+        var f2 = _faces[info.Face2];
+        Vec3 d1 = Inward(f1, a, e), d2 = Inward(f2, a, e);
+        var alpha = Math.Acos(Math.Clamp(Vec3.Dot(d1, d2), -1.0, 1.0)) * 180 / Math.PI; // the angle between the faces inside the material
         if (alpha < MinInnerAngle || alpha > MaxInnerAngle) return [];
 
         // at the end of a needle (a corner of a face of only a few degrees) the cuts of neighbouring edges would meet in nothing
-        foreach (var face in new[] { _faces[edge.Face1], _faces[edge.Face2] })
+        foreach (var face in new[] { f1, f2 })
         {
-            if (CornerAngle(face, edge.A) < MinCornerAngle || CornerAngle(face, edge.B) < MinCornerAngle) return [];
+            if (CornerAngle(face, info.VertexA) < MinCornerAngle || CornerAngle(face, info.VertexB) < MinCornerAngle) return [];
         }
 
-        var width = MathF.Min(Width(_faces[edge.Face1], edge.A, d1), Width(_faces[edge.Face2], edge.A, d2));
-        var halfAngle = alpha * MathF.PI / 360;
+        var width = Math.Min(Width(f1, a, d1), Width(f2, a, d2));
+        var halfAngle = alpha * Math.PI / 360;
 
         if (kind == EdgeKind.Chamfer)
         {
-            var s = MathF.Min(size, Margin * width);
-            var normal = Vector3.Normalize(edge.Normal1 + edge.Normal2);
-            return [(normal, Vector3.Dot(normal, edge.A + s * d1))];
+            var s = Math.Min(size, Margin * width);
+            var normal = Vec3.Normalize(info.Normal1 + info.Normal2);
+            return [(normal, Vec3.Dot(normal, a + s * d1))];
         }
 
         // a circle of the radius r that touches both faces: its tangent points are r / tan(angle / 2) from the edge
-        var radius = MathF.Min(size, Margin * width * MathF.Tan(halfAngle));
-        var tangent = radius / MathF.Tan(halfAngle);
-        var center = edge.A + tangent * d1 - radius * edge.Normal1;
-        var turn = MathF.Acos(Math.Clamp(Vector3.Dot(edge.Normal1, edge.Normal2), -1f, 1f));
-        var steps = Math.Max(2, (int)MathF.Ceiling(QuarterSteps * turn / (MathF.PI / 2)));
-        var result = new List<(Vector3, float)>(steps);
+        var radius = Math.Min(size, Margin * width * Math.Tan(halfAngle));
+        var tangent = radius / Math.Tan(halfAngle);
+        var center = a + tangent * d1 - radius * info.Normal1;
+        var turn = Math.Acos(Math.Clamp(Vec3.Dot(info.Normal1, info.Normal2), -1.0, 1.0));
+        var steps = Math.Max(2, (int)Math.Ceiling(QuarterSteps * turn / (Math.PI / 2)));
+        var result = new List<(Vec3, double)>(steps);
         for (var k = 0; k < steps; k++)
         {
             // planes touching the arc in the middle of each of its pieces: together they lie around the arc
-            var f = (k + 0.5f) / steps;
-            var normal = (MathF.Sin((1 - f) * turn) * edge.Normal1 + MathF.Sin(f * turn) * edge.Normal2) / MathF.Sin(turn);
-            result.Add((normal, Vector3.Dot(normal, center) + radius));
+            var f = (k + 0.5) / steps;
+            var normal = Vec3.Normalize((Math.Sin((1 - f) * turn) * info.Normal1 + Math.Sin(f * turn) * info.Normal2) / Math.Sin(turn));
+            result.Add((normal, Vec3.Dot(normal, center) + radius));
         }
 
         return result;
     }
 
-    /// <summary>The angle in degrees that the face has at its corner at <paramref name="corner"/>.</summary>
-    private static float CornerAngle(List<Vector3> face, Vector3 corner)
+    /// <summary>The angle in degrees that the face has at its corner at <paramref name="cornerId"/>.</summary>
+    private double CornerAngle(List<int> face, int cornerId)
     {
-        var index = face.FindIndex(v => Vector3.DistanceSquared(v, corner) < 1e-8f);
+        var index = face.IndexOf(cornerId);
         if (index < 0) return 180;
-        var a = face[(index + face.Count - 1) % face.Count] - face[index];
-        var b = face[(index + 1) % face.Count] - face[index];
-        return MathF.Acos(Math.Clamp(Vector3.Dot(Vector3.Normalize(a), Vector3.Normalize(b)), -1f, 1f)) * 180 / MathF.PI;
+        var corner = _vertices[face[index]];
+        var a = _vertices[face[(index + face.Count - 1) % face.Count]] - corner;
+        var b = _vertices[face[(index + 1) % face.Count]] - corner;
+        return Math.Acos(Math.Clamp(Vec3.Dot(Vec3.Normalize(a), Vec3.Normalize(b)), -1.0, 1.0)) * 180 / Math.PI;
     }
 
     /// <summary>The direction in the face that leads from the edge (through <paramref name="onEdge"/>, along <paramref name="edgeDirection"/>) into the face.</summary>
-    private static Vector3 Inward(List<Vector3> face, Vector3 onEdge, Vector3 edgeDirection)
+    private Vec3 Inward(List<int> face, Vec3 onEdge, Vec3 edgeDirection)
     {
-        var center = face.Aggregate(Vector3.Zero, (sum, v) => sum + v) / face.Count;
+        var center = Vec3.Zero;
+        foreach (var id in face) center += _vertices[id];
+        center /= face.Count;
         var toCenter = center - onEdge;
-        return Vector3.Normalize(toCenter - edgeDirection * Vector3.Dot(toCenter, edgeDirection));
+        return Vec3.Normalize(toCenter - edgeDirection * Vec3.Dot(toCenter, edgeDirection));
     }
 
     /// <summary>How far the face reaches away from the edge, in the direction <paramref name="inward"/>.</summary>
-    private static float Width(List<Vector3> face, Vector3 onEdge, Vector3 inward) => face.Max(v => Vector3.Dot(v - onEdge, inward));
+    private double Width(List<int> face, Vec3 onEdge, Vec3 inward)
+    {
+        var max = double.NegativeInfinity;
+        foreach (var id in face)
+        {
+            var d = Vec3.Dot(_vertices[id] - onEdge, inward);
+            if (d > max) max = d;
+        }
+
+        return max;
+    }
 
     // ---- cutting --------------------------------------------------------------------------------------
 
     /// <summary>Keeps what is on the side of the plane where <c>dot(normal, p) &lt;= offset</c>.</summary>
-    private void Clip(Vector3 normal, float offset)
+    private void Clip(Vec3 normal, double offset)
     {
-        var result = new List<List<Vector3>>();
-        var onPlane = new List<Vector3>();
-        var cut = false; // is anything in front of the plane?
+        var dist = new double[_vertices.Count];
+        var side = new int[_vertices.Count];
+        var visited = new bool[_vertices.Count];
+        var anyOutside = false;
+        var anyInside = false;
+
         foreach (var face in _faces)
         {
-            var kept = new List<Vector3>(face.Count + 2);
-            for (var i = 0; i < face.Count; i++)
+            foreach (var id in face)
             {
-                Vector3 a = face[i], b = face[(i + 1) % face.Count];
-                float da = Vector3.Dot(normal, a) - offset, db = Vector3.Dot(normal, b) - offset;
-                bool aIn = da <= OnPlane, bIn = db <= OnPlane;
-                if (!aIn) cut = true;
-                if (aIn) kept.Add(a);
-                if (aIn != bIn) kept.Add(Intersect(a, da, b, db));
-            }
-
-            var clean = Clean(kept);
-            if (clean.Count < 3) continue;
-            result.Add(clean);
-            foreach (var v in clean)
-            {
-                if (MathF.Abs(Vector3.Dot(normal, v) - offset) <= OnPlane * 10) onPlane.Add(v);
+                if (visited[id]) continue;
+                visited[id] = true;
+                var d = Vec3.Dot(normal, _vertices[id]) - offset;
+                dist[id] = d;
+                if (d > OnPlane) { side[id] = 1; anyOutside = true; }
+                else if (d < -OnPlane) { side[id] = -1; anyInside = true; }
+                else side[id] = 0;
             }
         }
 
-        if (!cut) return; // the plane does not touch the solid: nothing changes
+        if (!anyOutside || !anyInside) return; // plane does not cut through the solid
 
-        // something was cut away: the opening is closed with a face in the plane
-        if (onPlane.Count >= 3)
+        var cuts = new Dictionary<(int, int), int>();
+        int CutVertex(int a, int b)
         {
-            var cap = Cap(onPlane, normal);
-            if (cap.Count >= 3) result.Add(cap);
+            var key = a < b ? (a, b) : (b, a);
+            if (cuts.TryGetValue(key, out var id)) return id;
+            var (u, v) = key;
+            var du = dist[u];
+            var dv = dist[v];
+            var t = Math.Clamp(du / (du - dv), 0.0, 1.0);
+            var p = _vertices[u] + (_vertices[v] - _vertices[u]) * t;
+            id = _vertices.Count;
+            _vertices.Add(p);
+            cuts[key] = id;
+            return id;
+        }
+
+        var result = new List<List<int>>(_faces.Count + 1);
+        foreach (var face in _faces)
+        {
+            var hasInside = false;
+            foreach (var id in face)
+            {
+                if (side[id] < 0) { hasInside = true; break; }
+            }
+
+            if (!hasInside) continue;
+
+            var kept = new List<int>(face.Count + 1);
+            for (var i = 0; i < face.Count; i++)
+            {
+                var a = face[i];
+                var b = face[(i + 1) % face.Count];
+                var sa = side[a];
+                var sb = side[b];
+                if (sa <= 0) kept.Add(a);
+                if ((sa < 0 && sb > 0) || (sa > 0 && sb < 0)) kept.Add(CutVertex(a, b));
+            }
+
+            if (kept.Count >= 3) result.Add(kept);
+        }
+
+        // Every directed edge of the kept faces whose reverse is missing lies on the cut opening;
+        // reversing those boundary edges traces the exact counter-clockwise cap face(s).
+        var directed = new HashSet<(int, int)>();
+        foreach (var face in result)
+        {
+            for (var i = 0; i < face.Count; i++) directed.Add((face[i], face[(i + 1) % face.Count]));
+        }
+
+        var capEdges = new Dictionary<int, List<int>>();
+        foreach (var (u, v) in directed)
+        {
+            if (directed.Contains((v, u))) continue;
+            if (!capEdges.TryGetValue(v, out var list)) capEdges[v] = list = [];
+            list.Add(u);
+        }
+
+        while (capEdges.Count > 0)
+        {
+            var start = capEdges.Keys.First();
+            var path = new List<int> { start };
+            var current = start;
+            while (capEdges.TryGetValue(current, out var targets) && targets.Count > 0)
+            {
+                var next = targets[^1];
+                targets.RemoveAt(targets.Count - 1);
+                if (targets.Count == 0) capEdges.Remove(current);
+
+                var loopAt = path.IndexOf(next);
+                if (loopAt >= 0)
+                {
+                    var cycle = path.GetRange(loopAt, path.Count - loopAt);
+                    if (cycle.Count >= 3) result.Add(cycle);
+                    path.RemoveRange(loopAt, path.Count - loopAt);
+                    if (path.Count == 0) break;
+                    path.Add(next);
+                    current = next;
+                }
+                else
+                {
+                    path.Add(next);
+                    current = next;
+                }
+            }
         }
 
         _faces = result;
     }
 
-    /// <summary>The point where the edge a-b crosses the plane; computed from the same end first, whichever way round the edge is given, so that both faces of the edge get the same point.</summary>
-    private static Vector3 Intersect(Vector3 a, float da, Vector3 b, float db)
-    {
-        if (Compare(b, a) < 0) (a, da, b, db) = (b, db, a, da);
-        var t = Math.Clamp(da / (da - db), 0f, 1f);
-        return a + (b - a) * t;
-    }
-
-    private static int Compare(Vector3 a, Vector3 b)
-    {
-        var c = a.X.CompareTo(b.X);
-        if (c != 0) return c;
-        c = a.Y.CompareTo(b.Y);
-        return c != 0 ? c : a.Z.CompareTo(b.Z);
-    }
-
-    /// <summary>The corners without neighbours that are the same point.</summary>
-    private static List<Vector3> Clean(List<Vector3> polygon)
-    {
-        var clean = new List<Vector3>(polygon.Count);
-        foreach (var p in polygon)
-        {
-            if (clean.Count == 0 || Vector3.DistanceSquared(clean[^1], p) > 1e-10f) clean.Add(p);
-        }
-
-        while (clean.Count > 1 && Vector3.DistanceSquared(clean[0], clean[^1]) <= 1e-10f) clean.RemoveAt(clean.Count - 1);
-        return clean;
-    }
-
-    /// <summary>The face that closes the cut: the points in the plane, once each, in counter-clockwise order around the normal.</summary>
-    private static List<Vector3> Cap(List<Vector3> points, Vector3 normal)
-    {
-        var unique = new List<Vector3>();
-        foreach (var p in points)
-        {
-            if (!unique.Any(u => Vector3.DistanceSquared(u, p) <= 1e-8f)) unique.Add(p);
-        }
-
-        if (unique.Count < 3) return unique;
-        var center = unique.Aggregate(Vector3.Zero, (sum, v) => sum + v) / unique.Count;
-        var helper = MathF.Abs(normal.Z) < 0.9f ? Vector3.UnitZ : Vector3.UnitX;
-        var u = Vector3.Normalize(Vector3.Cross(normal, helper));
-        var v = Vector3.Cross(normal, u);
-        return [.. unique.OrderBy(p => MathF.Atan2(Vector3.Dot(p - center, v), Vector3.Dot(p - center, u)))];
-    }
-
     // ---- edges and mesh -------------------------------------------------------------------------------
 
-    private static (int, int, int) Key(Vector3 v) => ((int)MathF.Round(v.X * 1e4f), (int)MathF.Round(v.Y * 1e4f), (int)MathF.Round(v.Z * 1e4f));
-
-    private static Vector3 NormalOf(List<Vector3> face)
+    private static Vec3 NormalOf(List<int> face, List<Vec3> vertices)
     {
-        var sum = Vector3.Zero; // Newell: robust for any convex polygon
+        var sum = Vec3.Zero; // Newell: robust for any convex polygon
         for (var i = 0; i < face.Count; i++)
         {
-            Vector3 a = face[i], b = face[(i + 1) % face.Count];
-            sum += new Vector3((a.Y - b.Y) * (a.Z + b.Z), (a.Z - b.Z) * (a.X + b.X), (a.X - b.X) * (a.Y + b.Y));
+            Vec3 a = vertices[face[i]], b = vertices[face[(i + 1) % face.Count]];
+            sum += new Vec3((a.Y - b.Y) * (a.Z + b.Z), (a.Z - b.Z) * (a.X + b.X), (a.X - b.X) * (a.Y + b.Y));
         }
 
-        return Vector3.Normalize(sum);
+        return Vec3.Normalize(sum);
     }
 
-    private static List<ConvexEdge> FindEdges(List<List<Vector3>> faces)
+    private static List<EdgeInfo> FindEdges(List<List<int>> faces, List<Vec3> vertices)
     {
-        var seen = new Dictionary<((int, int, int), (int, int, int)), (int Face, Vector3 A, Vector3 B)>();
-        var edges = new List<ConvexEdge>();
+        var normals = faces.Select(f => NormalOf(f, vertices)).ToArray();
+        var seen = new Dictionary<(int, int), int>();
+        var edges = new List<EdgeInfo>();
         for (var f = 0; f < faces.Count; f++)
         {
             var face = faces[f];
             for (var i = 0; i < face.Count; i++)
             {
-                Vector3 a = face[i], b = face[(i + 1) % face.Count];
-                if (seen.Remove((Key(b), Key(a)), out var other))
-                    edges.Add(new ConvexEdge(other.B, other.A, other.Face, f, NormalOf(faces[other.Face]), NormalOf(face)));
-                else seen[(Key(a), Key(b))] = (f, a, b);
+                int a = face[i], b = face[(i + 1) % face.Count];
+                if (seen.Remove((b, a), out var otherFace))
+                {
+                    var n1 = normals[otherFace];
+                    var n2 = normals[f];
+                    var pub = new ConvexEdge(
+                        vertices[a].ToVector3(), vertices[b].ToVector3(),
+                        otherFace, f, n1.ToVector3(), n2.ToVector3());
+                    edges.Add(new EdgeInfo(pub, a, b, otherFace, f, n1, n2));
+                }
+                else
+                {
+                    seen[(a, b)] = f;
+                }
             }
         }
 
         return edges;
     }
 
-    /// <summary>The solid as one mesh: points at the same place are one vertex, every face is split into triangles around its middle.</summary>
+    /// <summary>The solid as one mesh: every face is split into triangles around its middle.</summary>
     public MeshData ToMesh()
     {
-        // points closer than WeldDistance are one vertex (the same point worked out along different edges differs in the last digits)
-        const float WeldDistance = 1e-4f, Cell = 1e-3f;
-        var cells = new Dictionary<(int, int, int), List<int>>();
+        var remap = new Dictionary<int, int>();
         var vertices = new List<Vector3>();
-        int Id(Vector3 v)
+        int Map(int id)
         {
-            int cx = (int)MathF.Floor(v.X / Cell), cy = (int)MathF.Floor(v.Y / Cell), cz = (int)MathF.Floor(v.Z / Cell);
-            for (var dx = -1; dx <= 1; dx++)
-            for (var dy = -1; dy <= 1; dy++)
-            for (var dz = -1; dz <= 1; dz++)
-            {
-                if (!cells.TryGetValue((cx + dx, cy + dy, cz + dz), out var list)) continue;
-                foreach (var id in list)
-                {
-                    if (Vector3.DistanceSquared(vertices[id], v) <= WeldDistance * WeldDistance) return id;
-                }
-            }
-
-            var added = vertices.Count;
-            vertices.Add(v);
-            if (!cells.TryGetValue((cx, cy, cz), out var own)) cells[(cx, cy, cz)] = own = [];
-            own.Add(added);
-            return added;
+            if (remap.TryGetValue(id, out var mapped)) return mapped;
+            mapped = vertices.Count;
+            vertices.Add(_vertices[id].ToVector3());
+            remap[id] = mapped;
+            return mapped;
         }
 
         var indices = new List<int>();
         foreach (var face in _faces)
         {
-            // merge corners that the welding makes the same, then split into triangles
-            var corners = new List<int>();
-            foreach (var v in face)
-            {
-                var id = Id(v);
-                if (corners.Count == 0 || corners[^1] != id) corners.Add(id);
-            }
+            if (face.Count < 3) continue;
+            var corners = new int[face.Count];
+            for (var i = 0; i < face.Count; i++) corners[i] = Map(face[i]);
 
-            while (corners.Count > 1 && corners[0] == corners[^1]) corners.RemoveAt(corners.Count - 1);
-            if (corners.Count < 3) continue;
-
-            if (corners.Count == 3)
+            if (corners.Length == 3)
             {
                 indices.AddRange(corners);
                 continue;
             }
 
+            var center = Vec3.Zero;
+            foreach (var id in face) center += _vertices[id];
             var middle = vertices.Count;
-            vertices.Add(corners.Aggregate(Vector3.Zero, (sum, c) => sum + vertices[c]) / corners.Count);
-            for (var i = 0; i < corners.Count; i++) indices.AddRange([middle, corners[i], corners[(i + 1) % corners.Count]]);
+            vertices.Add((center / face.Count).ToVector3());
+            for (var i = 0; i < corners.Length; i++) indices.AddRange([middle, corners[i], corners[(i + 1) % corners.Length]]);
         }
 
         return new MeshData([.. vertices], [.. indices]);

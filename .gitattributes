@@ -2,3 +2,5 @@
 *.png binary
 *.fwp binary
 *.fwt binary
+*.dll binary
+*.exe binary

@@ -16,13 +16,14 @@ up:
 # ===== project-specific =====
 # WPF app: built on Linux via EnableWindowsTargeting, runs only on Windows.
 WIN   := -p:EnableWindowsTargeting=true
-OUT   := build/win-x64/*
+OUT   := binary/*
 # Test projects targeting net10.0-windows (App, Viewport) need WPF at runtime and only run on Windows.
 LINUX_TESTS := $(filter-out %Formwerk.Tests.App.csproj %Formwerk.Tests.Viewport.csproj,$(wildcard tests/*/*.csproj))
 
 build: up
 > $(RUN)dotnet build Formwerk.sln -c Release $(WIN) --nologo -v minimal
-> $(RUN)dotnet publish src/Formwerk.App/Formwerk.App.csproj -c Release -r win-x64 --self-contained true -o build/win-x64 -p:DebugType=None -p:DebugSymbols=false $(WIN) --nologo -v minimal
+> $(RUN)rm -rf binary
+> $(RUN)dotnet publish src/Formwerk.App/Formwerk.App.csproj -c Release -r win-x64 --self-contained true -o binary -p:DebugType=None -p:DebugSymbols=false $(WIN) --nologo -v minimal
 
 # One test project at a time: the speed tests measure wall-clock time.
 test: up

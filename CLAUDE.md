@@ -43,14 +43,14 @@ For every step: before starting, a brief description of what will be done; after
 .\scripts\build.ps1            # build + test + publish the self-contained program into .\binary
 .\scripts\build.ps1 -SkipTests
 ```
-Run `scripts\build.ps1` after every work step. The executable is `binary\Formwerk.exe`; the `binary` folder holds everything needed to run the program and can be copied to another computer as it is (generated, not in git).
+Run `make build` (Linux devcontainer) or `scripts\build.ps1` (Windows) after every work step. The executable is `binary\Formwerk.exe`; the `binary` folder holds everything needed to run the program and is committed to git so it can be downloaded and executed directly without building.
 
 ## Documentation
 `Documentation.md` explains the project, folders, modules and code. Update it in the same step as any change to projects, folders, public types, tests or requirement status (rules in its last section), then run the build script.
 
 ## Conventions
 - Decimal separator in all numeric input is the dot (`0.5`); the comma only separates function arguments (`min(3,4)`).
-- The project is under git (local repository, branch `master`). **After every finished feature (one requirement ID or one clearly named fix) commit everything**: only after the build script is green and `Documentation.md` and `currentstep.md` are updated. The message starts with the ID and a short summary (`F-HOL-02: countersink and counterbore`), a few lines say what and why, and it ends with the `Co-Authored-By` line. Then push to `origin` (GitHub, `git push`); never force push, never rewrite history, never commit `binary/`, `bin/`, `obj/` (they are in `.gitignore`).
+- The project is under git (local repository, branch `master`). **After every finished feature (one requirement ID or one clearly named fix) commit everything**: only after the build script is green and `Documentation.md` and `currentstep.md` are updated. The message starts with the ID and a short summary (`F-HOL-02: countersink and counterbore`), a few lines say what and why, and it ends with the `Co-Authored-By` line. Then push to `origin` (GitHub, `git push`); never force push, never rewrite history, always build and commit the updated `binary/` output folder, and never commit `bin/`, `obj/`, `build/` (they are in `.gitignore`).
 
 ## Definition of done
 Acceptance test green - undo/redo works - mouse and numeric input - dark theme + English resources - save/load keeps state - no new warnings.

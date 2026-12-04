@@ -25,8 +25,8 @@ All values are in millimetres and degrees. The decimal separator is the dot; the
 
 ## Run it
 
-Windows 10 or 11, 64 bit. No installation and no .NET runtime needed: build once (below), then copy the **`binary`** folder to any
-computer and start `binary\Formwerk.exe`.
+Windows 10 or 11, 64 bit. No installation and no .NET runtime needed: download the repository (or copy the **`binary`** folder to any
+computer) and start `binary\Formwerk.exe`.
 
 ## Build it
 
